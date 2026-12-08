@@ -56,7 +56,9 @@ def get_weather(lat: float, lon: float) -> dict:
             time.sleep(2)  # Wait 2 seconds before retrying
 
 # ── 3. Tool registry ────────────────────────────────────────────────────────
-
+TOOLS = {
+    "get_weather": get_weather,
+}
 
 # ── 4. LLM client ───────────────────────────────────────────────────────────
 llm = ChatOllama(model="llama3.2", temperature=0.0)
@@ -65,17 +67,54 @@ llm = ChatOllama(model="llama3.2", temperature=0.0)
 SYSTEM = textwrap.dedent("""
 You are a weather agent with one tool:
 
+get_weather(lat:float, lon:float)
+    → {"high": float, "low": float, "conditions": str}
+    Returns today's weather forecast with temperatures in Celsius
+
+You MUST follow this exact format. Do NOT add extra text or explanations.
+
+To use the tool, output EXACTLY this format:
+Thought: <your reasoning>
+Action: get_weather
+Args: {"lat": <latitude>, "lon": <longitude>}
+
+Example:
+Thought: I need to get weather for London at coordinates 51.5074, -0.1278
+Action: get_weather
+Args: {"lat": 51.5074, "lon": -0.1278}
+
+When you have the information needed to answer, output:
+Thought: <your reasoning>
+Final: <complete natural language answer - NO Thought/Action/Args format here>
+
+Example of Final:
+Thought: I now have the weather data for London
+Final: Today in London will be Slight rain showers with a high of 12.7°C and a low of 8.6°C.
+
+CRITICAL RULES:
+1. Follow the format EXACTLY - every response must start with "Thought:"
+2. NEVER make up or hallucinate tool results
+3. After outputting Action/Args, STOP and wait for Observation
+4. Only proceed after you receive the actual Observation
+5. After "Final:" output ONLY plain text - do NOT use Thought/Action/Args format
 """).strip()
 
 # ── 6. TAO run helper ───────────────────────────────────────────────────────
 def run(question: str) -> str:
-   
+    """Execute the TAO loop, letting the AI decide which tools to call."""
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user",   "content": question},
+    ]
 
     print("\n--- Thought → Action → Observation loop ---\n")
 
     max_iterations = 5  # Safety limit
     for i in range(max_iterations):
- 
+        # Get AI's next step
+        reply = llm.invoke(messages)
+        response = reply.content.strip()
+        print(response + "\n")
 
         # Check if AI is done
         if "Final:" in response:
@@ -91,6 +130,8 @@ def run(question: str) -> str:
                 args_text = response.split("Args:")[1].split("\n")[0].strip()
 
                 # Get the tool function
+                tool_name = action_line
+                tool_func = TOOLS.get(tool_name)
 
                 if tool_func is None:
                     print(f"⚠️  Unknown tool: '{tool_name}'\n")
@@ -98,11 +139,13 @@ def run(question: str) -> str:
                     break
 
                 # Parse arguments and call the tool
-
+                args = json.loads(args_text)
+                observation = tool_func(**args)
                 print(f"Observation: {observation}\n")
 
                 # Add to conversation history
-
+                messages.append({"role": "assistant", "content": response})
+                messages.append({"role": "user", "content": f"Observation: {observation}"})
             except json.JSONDecodeError as e:
                 print(f"⚠️  Failed to parse Args as JSON: {e}\n")
                 print(f"Args text was: {args_text}\n")

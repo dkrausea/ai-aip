@@ -37,6 +37,10 @@ from langchain_ollama import ChatOllama
 SYSTEM_TEMPLATE = textwrap.dedent("""
 You are a weather information agent.
 
+The tools below were discovered from the MCP server at runtime.
+Use ONLY these tools:
+
+{tool_catalogue}
 
 IMPORTANT: When the observations already answer the user's question, stop calling
 tools and respond with:
@@ -127,6 +131,13 @@ def format_tool_examples(tools) -> str:
     return "\n\n".join(examples)
 
 
+def build_system_prompt(tools) -> str:
+    """Fill the template with the tools the MCP server just advertised."""
+    return SYSTEM_TEMPLATE.format(
+        tool_catalogue=format_tool_catalogue(tools),
+        tool_names=", ".join(t.name for t in tools),
+        tool_examples=format_tool_examples(tools),
+    )
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 3.  Robust unwrap helper                                         ║
@@ -186,6 +197,19 @@ async def run_dynamic(city: str, question: str, max_steps: int = 10) -> None:
     llm = ChatOllama(model="llama3.2", temperature=0.0)
 
     async with Client("http://127.0.0.1:8000/mcp/") as mcp:
+        # ---- MCP DISCOVERY: ask the server what it offers (tools/list) ----
+        # This is the same call scripts/discover_tools.py made. The agent's
+        # prompt is built from the RESULT, so the server is the single source
+        # of truth for what tools exist.
+        tools = await mcp.list_tools()
+        tool_names = {t.name for t in tools}
+        print(f"\n🔎 Discovered {len(tools)} tool(s) from the MCP server: "
+              f"{', '.join(sorted(tool_names))}")
+
+        messages = [
+            {"role": "system", "content": build_system_prompt(tools)},
+            {"role": "user", "content": question},
+        ]
 
         print("\n" + "="*60)
         print("Dynamic TAO Agent - LLM Controls Tool Selection")
@@ -275,6 +299,7 @@ async def run_dynamic(city: str, question: str, max_steps: int = 10) -> None:
             print(f"\n→ Calling MCP tool: {action}({json.dumps(args)})")
 
             try:
+                result = unwrap(await mcp.call_tool(action, args))
             except ToolError as e:
                 print(f"❌ MCP Error: {e}\n")
                 # Add error to conversation and let LLM try to recover

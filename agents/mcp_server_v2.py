@@ -68,11 +68,37 @@ TRANSIENT_CODES = {429, 500, 502, 503, 504}  # HTTP codes worth retrying
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 3.  MCP Server initialization and tool definitions               ║
 # ╚══════════════════════════════════════════════════════════════════╝
+mcp = FastMCP("WeatherServer")
 
 # ─── Weather Tool ────────────────────────────────────────────────────
 
 @mcp.tool
 def get_weather(lat: float, lon: float) -> dict:
+    """
+    Fetch **current weather** from Open-Meteo and return a concise dict.
+
+    Retry policy
+    ------------
+    * Up to MAX_RETRIES total attempts with fresh connections.
+    * Retries on network errors **or** HTTP 429/5xx.
+    * Exponential back-off (1.5 s, 2.25 s, …).
+    * Each retry uses a new session to avoid connection pool issues.
+
+    Parameters
+    ----------
+    lat, lon : float
+        Geographic coordinates in decimal degrees.
+
+    Returns
+    -------
+    dict
+        {
+            "temperature_c": <float °C>,
+            "code":        <int WMO weathercode>,
+            "conditions":  <friendly description>,
+            "error":       <error message if request failed>
+        }
+    """
     url = (
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat}&longitude={lon}&current_weather=true"
@@ -224,6 +250,35 @@ def geocode_location(name: str) -> dict:
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 4.  Server startup                                                ║
 # ╚══════════════════════════════════════════════════════════════════╝
+@mcp.tool
+def get_forecast(lat: float, lon: float) -> dict:
+    """Get tomorrow's forecast high, low, and conditions for coordinates."""
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}"
+        "&daily=temperature_2m_max,temperature_2m_min,weather_code"
+        "&forecast_days=2&timezone=auto"
+    )
+    # Same retry policy the other tools use - this endpoint can be slow
+    for attempt in range(MAX_RETRIES):
+        try:
+            daily = requests.get(url, timeout=20).json()["daily"]
+            break
+        except requests.RequestException as e:
+            if attempt == MAX_RETRIES - 1:
+                return {"error": f"Forecast service failed after {MAX_RETRIES} attempts: {e}"}
+            time.sleep(BACKOFF_FACTOR ** attempt)
+
+    return {"tomorrow_high_c": daily["temperature_2m_max"][1],
+            "tomorrow_low_c": daily["temperature_2m_min"][1],
+            "tomorrow_conditions": WEATHER_CODES.get(daily["weather_code"][1], "Unknown")}
+
 if __name__ == "__main__":
     # Start HTTP server using FastAPI + Uvicorn
     # Clients connect to: http://127.0.0.1:8000/mcp/
+    mcp.run(
+        transport="http",
+        host="127.0.0.1",
+        port=8000,
+        path="/mcp/",
+    )
